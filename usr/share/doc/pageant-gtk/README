@@ -1,0 +1,9 @@
+Pageant im GNOME-Anwendungsmenü öffnen und eine PPK-Datei laden.
+PuTTY aus dem Pageant-Fenster oder dem Tray-Menü öffnen, um denselben
+SSH-Agenten zu verwenden.
+
+Für das Tray-Symbol muss GNOME AppIndicators anzeigen können.
+Unter GNOME kann dafür gnome-shell-extension-appindicator über die
+Erweiterungen-App eingeschaltet werden. Bei sichtbarem Tray-Host
+blendet X das Fenster aus. Ohne Tray-Host beendet X den Agenten.
+Pageant beenden im Tray-Menü beendet den Agenten und entlädt die Schlüssel.

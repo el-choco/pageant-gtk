@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Pageant für GNOME
+Comment=PuTTY-Schlüssel im SSH-Agenten verwalten
+Exec=/usr/bin/pageant-gtk
+Icon=dialog-password
+Terminal=false
+Categories=Network;
+DBusActivatable=false

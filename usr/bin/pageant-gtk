@@ -1,0 +1,269 @@
+#!/usr/bin/python3
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("AyatanaAppIndicator3", "0.1")
+from gi.repository import AyatanaAppIndicator3, Gio, GLib, Gtk
+
+
+class Pageant:
+    def __init__(self):
+        self.executable = shutil.which("pageant")
+        if not self.executable:
+            raise RuntimeError("Pageant fehlt. Installiere das Debian-Paket putty.")
+        self.directory = tempfile.TemporaryDirectory(
+            prefix="pageant-gtk-", dir=GLib.get_user_runtime_dir()
+        )
+        self.socket = Path(self.directory.name) / "agent.sock"
+        self.env = dict(os.environ, SSH_AUTH_SOCK=str(self.socket))
+        self.process = None
+        try:
+            self.process = subprocess.Popen(
+                [self.executable, "--foreground", "--symlink", str(self.socket)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            for _ in range(100):
+                if self.process.poll() is not None:
+                    break
+                if self.socket.is_socket():
+                    return
+                time.sleep(0.03)
+            raise RuntimeError("Pageant konnte seinen SSH-Socket nicht öffnen.")
+        except Exception:
+            self.close()
+            raise
+
+    def command(self, *arguments, timeout=10):
+        result = subprocess.run(
+            [self.executable, *arguments], env=self.env,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            errors="replace", timeout=timeout, start_new_session=True,
+        )
+        if result.returncode:
+            raise RuntimeError(result.stderr.strip() or result.stdout.strip()
+                               or "Pageant konnte die Aktion nicht ausführen.")
+        return result.stdout
+
+    def keys(self):
+        keys = []
+        for line in self.command("-l", "-E", "sha256").splitlines():
+            match = re.search(r"(?:^|\s)(SHA256:[A-Za-z0-9+/=]+)(?:\s|$)", line)
+            if match:
+                keys.append((line[match.end():].strip(), match[1]))
+        return keys
+
+    def close(self):
+        if self.process and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        self.directory.cleanup()
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, application, agent):
+        super().__init__(application=application, title="Pageant für GNOME")
+        self.agent = agent
+        self.worker = ThreadPoolExecutor(max_workers=1)
+        self.busy = False
+        self.set_default_size(740, 350)
+        self.connect("delete-event", self.on_close)
+
+        layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        layout.set_border_width(16)
+        self.add(layout)
+
+        buttons = Gtk.Box(spacing=8)
+        layout.pack_start(buttons, False, False, 0)
+        self.add_button = self.button(buttons, "Schlüssel hinzufügen", self.add_key)
+        self.remove_button = self.button(buttons, "Schlüssel entladen", self.remove_key)
+        self.refresh_button = self.button(buttons, "Aktualisieren", self.refresh)
+        self.putty_button = self.button(buttons, "PuTTY öffnen", self.launch_putty)
+
+        self.model = Gtk.ListStore(str, str)
+        self.table = Gtk.TreeView(model=self.model)
+        for index, title in enumerate(("Kommentar", "SHA-256-Fingerabdruck")):
+            column = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=index)
+            column.set_resizable(True)
+            column.set_expand(index == 0)
+            self.table.append_column(column)
+        self.table.get_selection().connect("changed", self.update_buttons)
+        scroll = Gtk.ScrolledWindow()
+        scroll.add(self.table)
+        layout.pack_start(scroll, True, True, 0)
+        self.status = Gtk.Label(xalign=0)
+        self.status.set_line_wrap(True)
+        layout.pack_start(self.status, False, False, 0)
+        self.setup_tray()
+        self.show_all()
+        self.refresh()
+
+    @staticmethod
+    def button(box, label, callback):
+        button = Gtk.Button(label=label)
+        button.connect("clicked", callback)
+        box.pack_start(button, False, False, 0)
+        return button
+
+    def update_buttons(self, *_):
+        _, selected = self.table.get_selection().get_selected()
+        for button in (self.add_button, self.refresh_button, self.putty_button):
+            button.set_sensitive(not self.busy)
+        self.remove_button.set_sensitive(not self.busy and selected is not None)
+
+    def show_error(self, message):
+        dialog = Gtk.MessageDialog(
+            transient_for=self, modal=True, message_type=Gtk.MessageType.ERROR,
+            buttons=Gtk.ButtonsType.CLOSE, text=str(message),
+        )
+        dialog.run()
+        dialog.destroy()
+
+    def perform(self, operation=None):
+        self.busy = True
+        self.update_buttons()
+        self.status.set_text("Pageant arbeitet …")
+
+        def work():
+            if operation:
+                operation()
+            return self.agent.keys()
+
+        def completed(future):
+            self.busy = False
+            try:
+                keys = future.result()
+            except Exception as error:
+                self.status.set_text("Aktion fehlgeschlagen.")
+                self.show_error(error)
+            else:
+                self.model.clear()
+                for key in keys:
+                    self.model.append(key)
+                self.status.set_text(
+                    f"Geladene Schlüssel: {len(keys)}. Öffne PuTTY über dieses Fenster."
+                )
+            self.update_buttons()
+            return GLib.SOURCE_REMOVE
+
+        self.worker.submit(work).add_done_callback(
+            lambda future: GLib.idle_add(completed, future)
+        )
+
+    def refresh(self, *_):
+        self.perform()
+
+    def add_key(self, *_):
+        dialog = Gtk.FileChooserNative.new(
+            "PuTTY-Schlüssel auswählen", self, Gtk.FileChooserAction.OPEN,
+            "Laden", "Abbrechen",
+        )
+        file_filter = Gtk.FileFilter()
+        file_filter.set_name("PuTTY-Schlüssel (*.ppk)")
+        file_filter.add_pattern("*.[pP][pP][kK]")
+        dialog.add_filter(file_filter)
+        accepted = dialog.run() == Gtk.ResponseType.ACCEPT
+        filename = dialog.get_filename() if accepted else None
+        dialog.destroy()
+        if filename:
+            self.perform(lambda: self.agent.command(
+                "--gui-prompt", "-a", filename, timeout=180
+            ))
+
+    def remove_key(self, *_):
+        model, selected = self.table.get_selection().get_selected()
+        if selected is not None:
+            fingerprint = model[selected][1]
+            self.perform(lambda: self.agent.command("-d", fingerprint))
+
+    def launch_putty(self, *_):
+        try:
+            subprocess.Popen(["putty"], env=self.agent.env, start_new_session=True)
+        except OSError as error:
+            self.show_error(error)
+
+    def setup_tray(self):
+        tray = AyatanaAppIndicator3
+        self.indicator = tray.Indicator.new(
+            "pageant-gtk", "dialog-password", tray.IndicatorCategory.APPLICATION_STATUS
+        )
+        self.indicator.set_title("Pageant für GNOME")
+        menu = Gtk.Menu()
+        for label, callback in (
+            ("Schlüssel anzeigen", lambda *_: self.present()),
+            ("PuTTY öffnen", self.launch_putty),
+            ("Pageant beenden", self.quit_agent),
+        ):
+            item = Gtk.MenuItem(label=label)
+            item.connect("activate", callback)
+            menu.append(item)
+        menu.show_all()
+        self.indicator.set_menu(menu)
+        self.indicator.set_status(tray.IndicatorStatus.ACTIVE)
+
+    @staticmethod
+    def tray_available():
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            result = bus.call_sync(
+                "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                "org.freedesktop.DBus", "NameHasOwner",
+                GLib.Variant("(s)", ("org.kde.StatusNotifierWatcher",)),
+                GLib.VariantType.new("(b)"), Gio.DBusCallFlags.NONE, 500, None,
+            )
+            return result.unpack()[0]
+        except GLib.Error:
+            return False
+
+    def quit_agent(self, *_):
+        if self.busy:
+            self.present()
+            return
+        self.indicator.set_status(AyatanaAppIndicator3.IndicatorStatus.PASSIVE)
+        self.worker.shutdown(wait=False)
+        self.agent.close()
+        self.destroy()
+
+    def on_close(self, *_):
+        if self.tray_available():
+            self.hide()
+        else:
+            self.quit_agent()
+        return True
+
+
+class Application(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="de.paco.PageantGtk")
+
+    def do_activate(self):
+        if self.get_active_window():
+            self.get_active_window().present()
+            return
+        try:
+            Window(self, Pageant())
+        except (OSError, RuntimeError) as error:
+            dialog = Gtk.MessageDialog(
+                modal=True, message_type=Gtk.MessageType.ERROR,
+                buttons=Gtk.ButtonsType.CLOSE, text=str(error),
+            )
+            dialog.run()
+            dialog.destroy()
+            self.quit()
+
+
+if __name__ == "__main__":
+    raise SystemExit(Application().run())

@@ -1,0 +1,11 @@
+Package: pageant-gtk
+Version: 0.2.0
+Architecture: all
+Maintainer: Pageant GTK
+Depends: putty, python3, python3-gi, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1
+Recommends: gnome-shell-extension-appindicator
+Section: net
+Priority: optional
+Description: GTK interface and tray menu for PuTTY Pageant
+ Loads and lists PuTTY private keys and launches PuTTY with the
+ application-managed Pageant agent.
